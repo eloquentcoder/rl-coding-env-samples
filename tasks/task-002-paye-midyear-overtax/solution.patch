@@ -1,0 +1,67 @@
+diff --git a/payroll/money.py b/payroll/money.py
+index 854f7de..c5013d1 100644
+--- a/payroll/money.py
++++ b/payroll/money.py
+@@ -1,4 +1,4 @@
+-from decimal import Decimal
++from decimal import ROUND_HALF_UP, Decimal
+ 
+ KOBO_PER_NAIRA = 100
+ 
+@@ -9,5 +9,5 @@ def naira(amount) -> int:
+ 
+ 
+ def to_kobo(value) -> int:
+-    """Round an exact kobo amount to a whole kobo for a deduction."""
+-    return int(round(float(value)))
++    """Round an exact kobo amount to a whole kobo, halves up (spec: Money)."""
++    return int(Decimal(value).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+diff --git a/payroll/payslip.py b/payroll/payslip.py
+index 511108e..dbb4ec1 100644
+--- a/payroll/payslip.py
++++ b/payroll/payslip.py
+@@ -1,4 +1,5 @@
+ from dataclasses import dataclass
++from decimal import Decimal
+ 
+ from .bands import annual_tax
+ from .components import Employee
+@@ -16,13 +17,23 @@ class Payslip:
+ 
+ 
+ def run_year(employee: Employee) -> list[Payslip]:
+-    """Produce the year's payslips for one employee."""
++    """Produce the year's payslips for one employee (cumulative method)."""
+     relief = rent_relief(employee.annual_rent)
+     slips = []
++    if not employee.months:
++        return slips
++    start = min(employee.months)
++    year_to_date = Decimal(0)
++    deducted = 0
+     for month in sorted(employee.months):
+         pay = employee.months[month]
+-        annual_taxable = max(0, taxable_before_rent(pay) * 12 - relief)
+-        paye = to_kobo(annual_tax(annual_taxable) / 12)
++        this_month = taxable_before_rent(pay)
++        year_to_date += this_month
++        worked, left = month - start + 1, 12 - month
++        projected = max(Decimal(0), year_to_date + this_month * left - relief)
++        due_to_date = annual_tax(projected) * worked / (worked + left)
++        paye = to_kobo(due_to_date) - deducted
++        deducted += paye
+         slips.append(
+             Payslip(
+                 month=month,
+diff --git a/payroll/reliefs.py b/payroll/reliefs.py
+index f31c7c5..675058c 100644
+--- a/payroll/reliefs.py
++++ b/payroll/reliefs.py
+@@ -22,5 +22,5 @@ def taxable_before_rent(pay: MonthlyPay) -> Decimal:
+ 
+ 
+ def rent_relief(annual_rent: int) -> Decimal:
+-    """Annual rent relief, in kobo."""
+-    return min(annual_rent, RENT_RELIEF_CAP) * RENT_RELIEF_RATE
++    """Annual rent relief, in kobo: 20% of rent, capped at NGN 500,000 of relief."""
++    return min(annual_rent * RENT_RELIEF_RATE, Decimal(RENT_RELIEF_CAP))

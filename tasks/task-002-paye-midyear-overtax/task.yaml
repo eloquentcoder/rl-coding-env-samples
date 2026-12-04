@@ -1,0 +1,46 @@
+id: task-002-paye-midyear-overtax
+title: PAYE deductions don't match finance's year-end numbers
+domain: payroll / statutory tax (PAYE)
+language: python
+python_version: "3.12"
+category: spec compliance, multi-file reasoning, financial rounding
+difficulty: hard
+files_touched_in_reference_fix: 3   # payroll/payslip.py, payroll/reliefs.py, payroll/money.py
+reference_fix_lines_changed: 27
+root_causes:
+  - payslip.py annualizes each month's pay instead of using the cumulative method in the spec
+  - reliefs.py caps the rent instead of capping the relief
+  - money.py rounds through float with banker's rounding instead of exact half-up
+
+environment:
+  dockerfile: Dockerfile
+  workdir: /workspace
+  network_during_eval: false
+  timeout_seconds: 1800
+
+prompt: prompt.md
+spec_in_repo: docs/PAYE_SPEC.md
+reference_solution: solution.patch
+
+grading:
+  command: bash /grader/tests/verify.sh
+  mount: "tests/ -> /grader/tests (read-only, grading time only)"
+  output: single JSON line on stdout; exit 0 = pass
+  hidden_tests: 19          # incl. 60 randomized payrolls checked against an independent reference implementation
+  visible_tests: 5
+  pass_condition: all 24 tests pass
+
+validation:
+  fails_before_fix: true    # 14 of 24 tests fail on the original code
+  passes_after_fix: true
+  deterministic: true       # no timing or threads; seeded randomness
+  partial_fix_checks:
+    - payslip.py and reliefs.py fixed, money.py not: 5 tests fail
+    - payslip.py and money.py fixed, reliefs.py not: 8 tests fail
+    - reliefs.py and money.py fixed, payslip.py not: 7 tests fail
+
+model_results:   # Codex CLI, graded by hidden tests; see docs/difficulty-ladder.md
+  - {model: gpt-5.6-luna, attempts: 2, passes: 1}
+  - {model: gpt-5.6-terra, attempts: 2, passes: 2}
+  - {model: gpt-6-luna, attempts: 2, passes: 1}
+measured_difficulty: medium   # every failure missed the rent-relief cap

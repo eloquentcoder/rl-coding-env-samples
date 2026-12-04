@@ -1,0 +1,106 @@
+diff --git a/amount.go b/amount.go
+index 13793d0..aba54fb 100644
+--- a/amount.go
++++ b/amount.go
+@@ -7,14 +7,32 @@ import (
+ )
+ 
+ // ParseAmount converts a statement amount such as "1,234.50" to kobo.
++// It parses the digits directly, so the result is exact: no floating point.
+ func ParseAmount(s string) (int64, error) {
+ 	clean := strings.ReplaceAll(strings.TrimSpace(s), ",", "")
+-	if clean == "" {
+-		return 0, fmt.Errorf("empty amount")
++	whole, frac, hasPoint := strings.Cut(clean, ".")
++	if whole == "" || !allDigits(whole) || (hasPoint && (len(frac) == 0 || len(frac) > 2 || !allDigits(frac))) {
++		return 0, fmt.Errorf("invalid amount %q", s)
+ 	}
+-	naira, err := strconv.ParseFloat(clean, 64)
+-	if err != nil || naira < 0 {
++	naira, err := strconv.ParseInt(whole, 10, 64)
++	if err != nil || naira > (1<<63-1)/100-1 {
+ 		return 0, fmt.Errorf("invalid amount %q", s)
+ 	}
+-	return int64(naira * 100), nil
++	kobo := int64(0)
++	if hasPoint {
++		for len(frac) < 2 {
++			frac += "0"
++		}
++		kobo, _ = strconv.ParseInt(frac, 10, 64)
++	}
++	return naira*100 + kobo, nil
++}
++
++func allDigits(s string) bool {
++	for _, c := range s {
++		if c < '0' || c > '9' {
++			return false
++		}
++	}
++	return true
+ }
+diff --git a/ledger.go b/ledger.go
+index 1c653a8..d47a181 100644
+--- a/ledger.go
++++ b/ledger.go
+@@ -2,6 +2,9 @@ package recon
+ 
+ import "time"
+ 
++// wat is West Africa Time, the business day used by finance (fixed UTC+01:00).
++var wat = time.FixedZone("WAT", 60*60)
++
+ // LedgerEntry is one transfer recorded in our system.
+ type LedgerEntry struct {
+ 	ID         string
+@@ -10,9 +13,9 @@ type LedgerEntry struct {
+ 	Reference  string
+ }
+ 
+-// BusinessDate is the calendar date the entry belongs to, as midnight UTC
++// BusinessDate is the WAT calendar date the entry belongs to, as midnight UTC
+ // so it compares directly with statement dates.
+ func (e LedgerEntry) BusinessDate() time.Time {
+-	t := e.Timestamp.UTC()
++	t := e.Timestamp.In(wat)
+ 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+ }
+diff --git a/matcher.go b/matcher.go
+index a9f604e..83dc27b 100644
+--- a/matcher.go
++++ b/matcher.go
+@@ -2,6 +2,7 @@ package recon
+ 
+ import (
+ 	"sort"
++	"strings"
+ 	"time"
+ )
+ 
+@@ -34,17 +35,20 @@ func Reconcile(entries []LedgerEntry, lines []BankLine) Report {
+ 	var report Report
+ 	for _, entry := range ordered {
+ 		day := entry.BusinessDate()
+-		chosen := -1
++		ref := strings.ToLower(entry.Reference)
++		chosen, chosenHasRef, chosenGap := -1, false, 0
+ 		for i, line := range lines {
+ 			if used[i] || line.AmountKobo != entry.AmountKobo {
+ 				continue
+ 			}
+ 			gap := daysBetween(day, line.Date)
+-			if gap < -postingWindowDays || gap > postingWindowDays {
+-				continue
++			if gap < 0 || gap > postingWindowDays {
++				continue // banks post on the business date or later
++			}
++			hasRef := ref != "" && strings.Contains(strings.ToLower(line.Narration), ref)
++			if chosen < 0 || (hasRef && !chosenHasRef) || (hasRef == chosenHasRef && gap < chosenGap) {
++				chosen, chosenHasRef, chosenGap = i, hasRef, gap
+ 			}
+-			chosen = i
+-			break
+ 		}
+ 		if chosen < 0 {
+ 			report.UnmatchedLedger = append(report.UnmatchedLedger, entry.ID)

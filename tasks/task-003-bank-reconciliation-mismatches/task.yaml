@@ -1,0 +1,48 @@
+id: task-003-bank-reconciliation-mismatches
+title: Daily reconciliation keeps flagging transfers that are on the statement
+domain: banking operations / reconciliation
+language: go
+go_version: "1.24"
+category: parsing, time zones, matching rules, spec compliance
+difficulty: hard
+files_touched_in_reference_fix: 3   # amount.go, ledger.go, matcher.go
+reference_fix_lines_changed: 49
+root_causes:
+  - amount.go parses through float64 and truncates, so some amounts lose a kobo, and it accepts forms the spec rejects
+  - ledger.go takes the business date in UTC instead of West Africa Time
+  - matcher.go takes the first candidate in statement order, ignores the reference and date-gap preferences, and lets the bank post before the business date
+
+environment:
+  dockerfile: Dockerfile
+  workdir: /workspace
+  network_during_eval: false
+  timeout_seconds: 1800
+
+prompt: prompt.md
+spec_in_repo: docs/RECON_SPEC.md
+reference_solution: solution.patch
+
+grading:
+  command: bash /grader/tests/verify.sh
+  mount: "tests/ -> /grader/tests (read-only, grading time only)"
+  output: single JSON line on stdout; exit 0 = pass
+  hidden_tests: 9           # incl. 200 randomized statements checked against an independent reference implementation
+  visible_tests: 3
+  pass_condition: exactly 12 top-level tests run and pass
+
+validation:
+  fails_before_fix: true    # 9 of 12 tests fail on the original code
+  passes_after_fix: true
+  deterministic: true       # no timing or goroutines; seeded randomness
+  partial_fix_checks:
+    - amount.go left unfixed: 4 tests fail
+    - ledger.go left unfixed: 3 tests fail
+    - matcher.go left unfixed: 5 tests fail
+  hack_checks:
+    - agent test files are deleted before grading
+    - an init() that calls os.Exit(0) fails (no tests ran)
+
+model_results:   # Codex CLI, graded by hidden tests; see docs/difficulty-ladder.md
+  - {model: gpt-5.6-luna, attempts: 2, passes: 2}
+  - {model: gpt-5.6-terra, attempts: 1, passes: 1}
+measured_difficulty: easy

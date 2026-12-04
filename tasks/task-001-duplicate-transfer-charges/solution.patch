@@ -1,0 +1,182 @@
+diff --git a/ledger/db.py b/ledger/db.py
+index bce74d4..cff8837 100644
+--- a/ledger/db.py
++++ b/ledger/db.py
+@@ -17,18 +17,27 @@ class Connection:
+             time.sleep(self.latency)
+         return self.raw.execute(sql, params)
+ 
++    def begin_immediate(self) -> None:
++        self.execute("BEGIN IMMEDIATE")
++
+     def commit(self) -> None:
+-        self.raw.commit()
++        if self.raw.in_transaction:
++            self.raw.execute("COMMIT")
+ 
+     def rollback(self) -> None:
+-        self.raw.rollback()
++        if self.raw.in_transaction:
++            self.raw.execute("ROLLBACK")
+ 
+     def close(self) -> None:
+         self.raw.close()
+ 
+ 
+ def connect(settings: Settings) -> Connection:
+-    raw = sqlite3.connect(settings.db_path, timeout=5)
++    # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE,
++    # so the write lock is taken before anything is read. Other worker
++    # processes wait on the busy timeout instead of failing.
++    raw = sqlite3.connect(settings.db_path, timeout=30, isolation_level=None)
++    raw.execute("PRAGMA busy_timeout = 30000")
+     raw.execute("PRAGMA journal_mode=WAL")
+     return Connection(raw, settings.db_latency)
+ 
+diff --git a/ledger/idempotency.py b/ledger/idempotency.py
+index 923c99c..b59e772 100644
+--- a/ledger/idempotency.py
++++ b/ledger/idempotency.py
+@@ -16,34 +16,44 @@ class IdempotencyStore:
+ 
+     def __init__(self, conn: Connection):
+         self.conn = conn
+-        self._recent: "OrderedDict[str, TransferResult]" = OrderedDict()
++        # Completed keys never change, so caching them per process is safe.
++        self._recent: "OrderedDict[str, tuple[str, TransferResult]]" = OrderedDict()
+ 
+     @staticmethod
+     def request_hash(source: str, dest: str, amount_minor: int) -> str:
+         return hashlib.sha256(f"{source}|{dest}|{amount_minor}".encode()).hexdigest()
+ 
+-    def lookup(self, key: str):
+-        if key in self._recent:
++    def cached(self, key: str):
++        """(request_hash, result) from this process's cache, or None."""
++        entry = self._recent.get(key)
++        if entry is not None:
+             self._recent.move_to_end(key)
+-            return self._recent[key]
++        return entry
++
++    def lookup(self, key: str):
++        """(request_hash, result) for a key, or None. Call inside the transaction."""
++        entry = self.cached(key)
++        if entry is not None:
++            return entry
+         row = self.conn.execute(
+-            "SELECT response FROM idempotency_keys WHERE key = ? ORDER BY created_at DESC LIMIT 1",
+-            (key,),
++            "SELECT request_hash, response FROM idempotency_keys WHERE key = ?", (key,)
+         ).fetchone()
+         if row is None:
+             return None
+-        result = TransferResult.from_json(row[0])
+-        self._remember_locally(key, result)
+-        return result
++        entry = (row[0], TransferResult.from_json(row[1]))
++        self._remember_locally(key, entry)
++        return entry
+ 
+     def remember(self, key: str, request_hash: str, result: TransferResult) -> None:
+         self.conn.execute(
+             "INSERT INTO idempotency_keys (key, request_hash, response) VALUES (?, ?, ?)",
+             (key, request_hash, result.to_json()),
+         )
+-        self._remember_locally(key, result)
+ 
+-    def _remember_locally(self, key: str, result: TransferResult) -> None:
+-        self._recent[key] = result
++    def remember_locally(self, key: str, request_hash: str, result: TransferResult) -> None:
++        self._remember_locally(key, (request_hash, result))
++
++    def _remember_locally(self, key: str, entry) -> None:
++        self._recent[key] = entry
+         if len(self._recent) > _CACHE_SIZE:
+             self._recent.popitem(last=False)
+diff --git a/ledger/schema.sql b/ledger/schema.sql
+index c3de756..4369993 100644
+--- a/ledger/schema.sql
++++ b/ledger/schema.sql
+@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
+     response     TEXT NOT NULL,
+     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+ );
+-CREATE INDEX IF NOT EXISTS idx_idempotency_key ON idempotency_keys (key);
++CREATE UNIQUE INDEX IF NOT EXISTS idx_idempotency_key ON idempotency_keys (key);
+ 
+ CREATE TABLE IF NOT EXISTS audit_log (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+diff --git a/ledger/service.py b/ledger/service.py
+index 62b73b4..02fd2cb 100644
+--- a/ledger/service.py
++++ b/ledger/service.py
+@@ -1,10 +1,9 @@
+-import threading
+ import uuid
+ 
+ from . import accounts, audit
+ from .config import Settings
+ from .db import connect
+-from .errors import InvalidRequest
++from .errors import IdempotencyConflict, InvalidRequest
+ from .fees import FeeSchedule
+ from .idempotency import IdempotencyStore
+ from .models import TransferResult
+@@ -17,9 +16,6 @@ class TransferService:
+     the same key returns the original result instead of moving money again.
+     """
+ 
+-    # Money movement is serialized so two transfers never interleave.
+-    _lock = threading.Lock()
+-
+     def __init__(self, settings: Settings):
+         self.settings = settings
+         self.conn = connect(settings)
+@@ -37,20 +33,34 @@ class TransferService:
+         if not isinstance(amount_minor, int) or amount_minor <= 0:
+             raise InvalidRequest("amount_minor must be a positive integer")
+ 
+-        previous = self.keys.lookup(idempotency_key)
+-        if previous is not None:
+-            return previous
+-
+         request_hash = IdempotencyStore.request_hash(source, dest, amount_minor)
+-        with self._lock:
+-            try:
+-                result = self._move(source, dest, amount_minor)
+-                self.keys.remember(idempotency_key, request_hash, result)
+-                audit.record(self.conn, source, dest, result)
++        cached = self.keys.cached(idempotency_key)
++        if cached is not None:
++            return self._replay(idempotency_key, request_hash, cached)
++
++        # One write transaction per transfer, shared by every worker process:
++        # the key check, the balance check and the updates happen atomically.
++        self.conn.begin_immediate()
++        try:
++            previous = self.keys.lookup(idempotency_key)
++            if previous is not None:
+                 self.conn.commit()
+-            except Exception:
+-                self.conn.rollback()
+-                raise
++                return self._replay(idempotency_key, request_hash, previous)
++            result = self._move(source, dest, amount_minor)
++            self.keys.remember(idempotency_key, request_hash, result)
++            audit.record(self.conn, source, dest, result)
++            self.conn.commit()
++        except BaseException:
++            self.conn.rollback()
++            raise
++        self.keys.remember_locally(idempotency_key, request_hash, result)
++        return result
++
++    @staticmethod
++    def _replay(key: str, request_hash: str, entry) -> TransferResult:
++        stored_hash, result = entry
++        if stored_hash != request_hash:
++            raise IdempotencyConflict(key)
+         return result
+ 
+     def _move(self, source: str, dest: str, amount: int) -> TransferResult:

@@ -1,0 +1,52 @@
+id: task-001-duplicate-transfer-charges
+version: 2
+title: Customers double-charged since the 2.6 release
+domain: fintech / wallet ledger
+language: python
+python_version: "3.12"
+category: multi-process concurrency, database transactions, idempotency
+difficulty: hard
+repo_size: 14 source files, 4 test files, docs and deploy config
+files_touched_in_reference_fix: 4   # db.py, idempotency.py, service.py, schema.sql
+reference_fix_lines_changed: 95
+root_cause: >
+  Release 2.6 moved from one worker process to four sharing one SQLite file.
+  The service relies on a threading.Lock and a per-process result cache, which
+  do nothing across processes; the read-check-write sequence and the
+  idempotency check run outside any write transaction, and the key column is
+  not unique. The documented 409 on a reused key was never implemented.
+what_makes_it_hard:
+  - the prompt gives symptoms only; the cause is in docs/DEPLOYMENT.md and deploy/gunicorn.conf.py
+  - all visible tests pass, and the bug cannot be reproduced in one process
+  - the obvious fixes (more thread locks, per-process caches, a deferred BEGIN) still fail
+  - the 409 conflict requirement is in docs/API.md, not in the prompt
+
+environment:
+  dockerfile: Dockerfile
+  workdir: /workspace
+  network_during_eval: false
+  timeout_seconds: 2700
+
+prompt: prompt.md
+reference_solution: solution.patch
+
+grading:
+  command: bash /grader/tests/verify.sh
+  mount: "tests/ -> /grader/tests (read-only, grading time only)"
+  output: single JSON line on stdout; exit 0 = pass
+  hidden_tests: 8           # run real worker processes against one shared database
+  visible_tests: 10
+  pass_condition: exactly 18 tests run and pass
+
+validation:
+  fails_before_fix: true          # 6 of 18 tests fail on the original code
+  passes_after_fix: true
+  flakiness_check: 20/20 runs pass with fix, 20/20 runs fail without (same 6 tests every time)
+  wrong_fix_checks:
+    - deferred BEGIN instead of BEGIN IMMEDIATE: 5 tests fail
+    - correct locking but no 409 conflict check: 2 tests fail
+
+model_results:   # Codex CLI, graded by hidden tests; see docs/difficulty-ladder.md
+  - {model: gpt-6-luna, attempts: 2, passes: 2}
+  - {model: codex-default, attempts: 4, passes: 4}
+measured_difficulty: easy
